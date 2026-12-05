@@ -55,6 +55,8 @@ export interface ToolResultBlock {
   type: 'tool_result'
   callId: string
   content: string
+  /** Tool'un döndürdüğü görseller (ör. `browser_screenshot` ekran görüntüsü). */
+  images?: ImageBlock[]
   isError?: boolean
   /** Tool proje dosyalarını değiştirdiyse eklenen/silinen satır sayısı; yalnızca arayüz içindir, modele gitmez. */
   diff?: { added: number; removed: number }

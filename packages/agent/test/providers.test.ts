@@ -386,3 +386,24 @@ test('describeNetworkError: iç içe ve AggregateError nedenlerini açar', () =>
   )
   assert.equal(describeNetworkError(new Error('plain')), 'plain')
 })
+
+test('OpenRouter: effort değeri reasoning nesnesi olarak gönderilir', async () => {
+  let body: Record<string, unknown> | undefined
+  const fakeFetch = (async (_url: string, init: RequestInit) => {
+    body = JSON.parse(String(init.body)) as Record<string, unknown>
+    return Response.json({ choices: [{ finish_reason: 'stop', message: { content: 'ok' } }] })
+  }) as unknown as typeof fetch
+
+  const provider = new OpenAICompatibleProvider({
+    providerId: 'openrouter',
+    apiKey: 'key',
+    baseURL: 'https://openrouter.ai/api/v1',
+    model: 'stealth/tinsel-alpha',
+    maxTokens: 1000,
+    effort: 'max',
+    fetch: fakeFetch
+  })
+  await provider.complete(request())
+  assert.deepEqual(body?.reasoning, { effort: 'max' })
+  assert.equal(body?.reasoning_effort, undefined)
+})

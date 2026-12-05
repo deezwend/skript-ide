@@ -1518,9 +1518,15 @@ export class AgentPanel {
         )
         break
       }
-      case 'tool-start':
-        this.toolRows.get(event.call.id)?.classList.add('running')
+      case 'tool-start': {
+        const row = this.toolRows.get(event.call.id)
+        if (row) {
+          row.classList.add('running')
+          const group = row.closest<HTMLElement>('.agent-browser-group')
+          if (group) this.updateBrowserGroup(group)
+        }
         break
+      }
       case 'tool-result':
         this.renderToolResult(event.result)
         break
@@ -1594,6 +1600,14 @@ export class AgentPanel {
             'error'
           )
         else if (event.reason === 'max_turns') this.renderNote(l('Adım sınırına ulaşıldı; devam etmesi için yeniden yaz.', 'Step limit reached; send another message to continue.'))
+        else if (event.reason === 'loop_detected')
+          this.renderNote(
+            l(
+              'Agent aynı hatada takılı kaldığı için durduruldu; farklı bir talimatla devam edebilirsin.',
+              'Stopped because the agent got stuck repeating the same error; send a new instruction to continue.'
+            ),
+            'error'
+          )
         else if (event.reason === 'refusal') this.renderNote(l('Model bu isteği yanıtlamayı reddetti.', 'The model declined to answer this request.'))
         break
     }
@@ -1684,7 +1698,7 @@ export class AgentPanel {
       } else if (block.type === 'image') {
         this.append(this.imageBubble(block))
       } else if (block.type === 'tool_call') {
-        this.append(this.toolRow(block))
+        this.appendToolCall(block)
         if (block.name === 'run_subagent') this.append(this.subagentCard(block.id))
       } else if (block.type === 'tool_result') {
         this.renderToolResult(block)
@@ -1829,6 +1843,52 @@ export class AgentPanel {
     return container
   }
 
+  private appendToolCall(call: ToolCallBlock): void {
+    const row = this.toolRow(call)
+    if (!call.name.startsWith('browser_')) {
+      this.append(row)
+      return
+    }
+    const last = this.ui.transcript.lastElementChild
+    let group: HTMLElement
+    if (last instanceof HTMLElement && last.classList.contains('agent-browser-group')) {
+      group = last
+    } else {
+      group = el('details', 'agent-browser-group')
+      const summary = el('summary')
+      summary.append(
+        el('span', 'agent-tool-icon', '›'),
+        el('span', 'agent-tool-name', l('Tarayıcı', 'Browser')),
+        el('span', 'agent-browser-count'),
+        el('span', 'agent-tool-arg')
+      )
+      group.append(summary, el('div', 'agent-browser-steps'))
+      this.append(group)
+    }
+    group.querySelector('.agent-browser-steps')!.append(row)
+    this.updateBrowserGroup(group)
+  }
+
+  private updateBrowserGroup(group: HTMLElement): void {
+    const rows = [...group.querySelectorAll<HTMLElement>('.agent-browser-steps > .agent-tool')]
+    const total = rows.length
+    const running = rows.some((r) => r.classList.contains('running'))
+    const hasError = rows.some((r) => r.classList.contains('error'))
+    const allDone = total > 0 && rows.every((r) => r.classList.contains('ok') || r.classList.contains('error'))
+    group.classList.toggle('running', running)
+    group.classList.toggle('ok', !running && allDone && !hasError)
+    group.classList.toggle('error', !running && hasError)
+    const icon = group.querySelector(':scope > summary > .agent-tool-icon')
+    if (icon) icon.textContent = running ? '›' : hasError ? '✕' : allDone ? '✓' : '›'
+    const countEl = group.querySelector(':scope > summary > .agent-browser-count')
+    if (countEl) countEl.textContent = l(`· ${total} adım`, `· ${total} ${total === 1 ? 'step' : 'steps'}`)
+    const latest = rows.at(-1)
+    const latestName = latest?.querySelector('.agent-tool-name')?.textContent?.replace(/^browser_/, '') ?? ''
+    const latestArg = latest?.querySelector('.agent-tool-arg')?.textContent ?? ''
+    const argEl = group.querySelector(':scope > summary > .agent-tool-arg')
+    if (argEl) argEl.textContent = [latestName, latestArg].filter(Boolean).join(' ')
+  }
+
   private toolRow(call: ToolCallBlock): HTMLElement {
     const row = el('details', 'agent-tool')
     const summary = el('summary')
@@ -1838,7 +1898,7 @@ export class AgentPanel {
     return row
   }
 
-  private renderToolResult({ callId, content, isError = false, diff }: ToolResultBlock): void {
+  private renderToolResult({ callId, content, images, isError = false, diff }: ToolResultBlock): void {
     const row = this.toolRows.get(callId)
     if (!row) return
     row.querySelector('.agent-diff-stat')?.remove()
@@ -1847,8 +1907,20 @@ export class AgentPanel {
     row.classList.add(isError ? 'error' : 'ok')
     row.querySelector('.agent-tool-icon')!.textContent = isError ? '✕' : '✓'
     row.querySelector('.agent-tool-result')?.remove()
+    row.querySelectorAll('.agent-tool-image').forEach((n) => n.remove())
+    if (images?.length) {
+      for (const img of images) {
+        const node = document.createElement('img')
+        node.className = 'agent-tool-image'
+        node.src = `data:${img.mediaType};base64,${img.data}`
+        node.alt = 'Browser screenshot'
+        row.append(node)
+      }
+    }
     const shown = content.length > MAX_RESULT_PREVIEW ? `${content.slice(0, MAX_RESULT_PREVIEW)}\n…` : content
     row.append(el('pre', 'agent-tool-result', shown))
+    const group = row.closest<HTMLElement>('.agent-browser-group')
+    if (group) this.updateBrowserGroup(group)
   }
 
   private renderNote(text: string, kind: 'info' | 'error' | 'warning' = 'info'): void {
@@ -2546,6 +2618,39 @@ function reasoningText(block: ContentBlock): string {
 
 function toolArgument(call: ToolCallBlock): string {
   const input = (call.input ?? {}) as Record<string, unknown>
+  if (call.name.startsWith('browser_')) {
+    if (typeof input.url === 'string') {
+      try {
+        const u = new URL(input.url)
+        const short = `${u.host}${u.pathname === '/' ? '' : u.pathname}`
+        return short.length > 52 ? `${short.slice(0, 52)}…` : short
+      } catch {
+        return input.url.slice(0, 52)
+      }
+    }
+    if (call.name === 'browser_upload' && Array.isArray(input.paths)) {
+      return input.paths.map(String).join(', ').slice(0, 52)
+    }
+    if (call.name === 'browser_type' && typeof input.text === 'string') {
+      const t = input.text.length > 36 ? `${input.text.slice(0, 36)}…` : input.text
+      return `#${String(input.ref ?? '')} "${t}"`
+    }
+    if (call.name === 'browser_select' && typeof input.value === 'string') {
+      return `#${String(input.ref ?? '')} → "${input.value}"`
+    }
+    if (call.name === 'browser_wait') {
+      if (typeof input.text === 'string') return `"${input.text}"`
+      if (typeof input.gone === 'string') return `¬"${input.gone}"`
+      if (typeof input.timeoutMs === 'number') return `${input.timeoutMs}ms`
+      return ''
+    }
+    if (call.name === 'browser_scroll') return typeof input.direction === 'string' ? input.direction : 'down'
+    if (call.name === 'browser_press' && typeof input.key === 'string') return input.key
+    if (typeof input.query === 'string') return `"${input.query}"`
+    if (typeof input.ref === 'number') return `#${input.ref}`
+    if (typeof input.tab === 'number') return `tab ${input.tab}`
+    return ''
+  }
   if (typeof input.path === 'string') return input.path
   if (typeof input.query === 'string') return `"${input.query}"`
   // `run_subagent` başlığı

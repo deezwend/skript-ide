@@ -1,5 +1,5 @@
 import { ipcMain, session, WebContentsView, type BrowserWindow, type Debugger, type WebContents } from 'electron'
-import { ToolError, type BrowserController } from '@skript-ide/agent'
+import { ToolError, type BrowserController, type ImageBlock } from '@skript-ide/agent'
 import { IpcChannel, type BrowserBounds, type BrowserState } from '../shared/ipc'
 
 /** Kalıcı oturum: çerezler uygulama kapansa da saklanır, kullanıcı hesaplarına bir kez giriş yapar. */
@@ -9,52 +9,150 @@ const LOAD_TIMEOUT_MS = 20_000
 /** Panelin açılıp konumunu bildirmesi için bekleme sınırı. */
 const REVEAL_TIMEOUT_MS = 3000
 /** Yükle düğmesine tıklandıktan sonra dosya seçme penceresinin açılması için bekleme sınırı. */
-const CHOOSER_TIMEOUT_MS = 3000
+const CHOOSER_TIMEOUT_MS = 2500
 /** Sayfa metni ve öğe listesi modele gitmeden önce kısaltılır. */
-const MAX_TEXT = 6000
-const MAX_ELEMENTS = 80
+const MAX_TEXT = 4500
+const MAX_ELEMENTS = 140
+/** Ekran görüntüsü genişlik üst sınırı (token ve boyut dengesi). */
+const MAX_SCREENSHOT_WIDTH = 1280
 
-/** Sayfada çalışan betik: görünür etkileşimli öğeleri numaralar ve sayfa özetini döndürür. */
+/**
+ * Sayfada çalışan betik: görünür etkileşimli öğeleri (Shadow DOM, same-origin iframe, cursor:pointer
+ * menü/satır öğeleri ve açık modal/dropdown katmanları dahil) numaralar ve sayfa özetini döndürür.
+ */
 const SNAPSHOT_SCRIPT = `(() => {
-  const selector = 'a[href], button, input, select, textarea, summary, [role=button], [role=link], [role=checkbox], [role=tab], [role=menuitem], [role=switch], [role=option], [contenteditable=""], [contenteditable=true], [onclick]'
+  const BASE_SELECTOR = 'a[href], button, input, select, textarea, summary, label[for], [role=button], [role=link], [role=checkbox], [role=tab], [role=menuitem], [role=menuitemcheckbox], [role=menuitemradio], [role=switch], [role=option], [role=radio], [role=combobox], [role=textbox], [role=searchbox], [contenteditable=""], [contenteditable=true], [onclick], [tabindex]:not([tabindex="-1"])'
+  const POINTER_TAGS = new Set(['DIV', 'SPAN', 'LI', 'LABEL', 'TR', 'TD', 'A', 'I', 'SVG'])
+  const LAYER_SELECTOR = '[role=dialog], [role=alertdialog], [role=menu], [role=listbox], [aria-modal=true], dialog[open], .modal.show, .modal.open, .dropdown-menu.show, .dropdown-menu.open, .dropdown.open, .popover.show'
+  const ROW_SELECTOR = 'tr, li, [role=row], [role=listitem], .file, .file-item, .list-item, .card'
+
+  const clean = (t) => (t || '').replace(/\\s+/g, ' ').trim()
+  const isFile = (el) => el.tagName === 'INPUT' && el.type === 'file'
   const visible = (el) => {
     const r = el.getBoundingClientRect()
     if (r.width < 2 || r.height < 2) return false
     const s = getComputedStyle(el)
     return s.visibility !== 'hidden' && s.display !== 'none' && Number(s.opacity) > 0
   }
-  const clean = (t) => (t || '').replace(/\\s+/g, ' ').trim()
+
+  const seen = new Set()
+  const layerCandidates = []
+  const normalCandidates = []
+  const fileInputs = []
+
+  const inActiveLayer = (el) => {
+    try {
+      const layer = el.closest(LAYER_SELECTOR)
+      if (!layer) return null
+      if (!visible(layer)) return null
+      const role = layer.getAttribute('role') || ''
+      if (role === 'menu' || role === 'listbox' || /dropdown|popover/i.test(layer.className || '')) return 'menu'
+      return 'modal'
+    } catch { return null }
+  }
+
+  const collect = (root) => {
+    // 1) Bilinen etkileşimli öğeler
+    for (const el of root.querySelectorAll(BASE_SELECTOR)) {
+      if (seen.has(el) || el.disabled) continue
+      if (isFile(el)) { seen.add(el); fileInputs.push(el); continue }
+      if (!visible(el)) continue
+      const r = el.getBoundingClientRect()
+      if (r.bottom < -50 || r.top > innerHeight * 3) continue
+      seen.add(el)
+      const layer = inActiveLayer(el)
+      ;(layer ? layerCandidates : normalCandidates).push({ el, layer })
+    }
+    // 2) Modern UI'larda div/li/span/label ile yapılan tıklanabilir menü/buton öğeleri (cursor: pointer)
+    const maxArea = innerWidth * innerHeight * 0.45
+    for (const el of root.querySelectorAll('div, span, li, label, a:not([href])')) {
+      if (seen.has(el) || el.disabled) continue
+      if (!POINTER_TAGS.has(el.tagName)) continue
+      const r = el.getBoundingClientRect()
+      if (r.width < 8 || r.height < 8 || r.width * r.height > maxArea) continue
+      if (r.bottom < -50 || r.top > innerHeight * 3) continue
+      const s = getComputedStyle(el)
+      if (s.cursor !== 'pointer' || s.visibility === 'hidden' || s.display === 'none' || Number(s.opacity) === 0) continue
+      // İçinde zaten yakalanmış etkileşimli öğe varsa dış kapsayıcıyı ekleme
+      if (el.querySelector(BASE_SELECTOR)) continue
+      const label = clean(el.getAttribute('aria-label') || el.innerText || el.title || '')
+      if (!label || label.length > 100) continue
+      // Ebeveyni de zaten eklenmişse tekrar etme
+      let dup = false
+      for (let p = el.parentElement; p; p = p.parentElement) {
+        if (seen.has(p)) { dup = true; break }
+      }
+      if (dup) continue
+      seen.add(el)
+      const layer = inActiveLayer(el)
+      ;(layer ? layerCandidates : normalCandidates).push({ el, layer })
+    }
+    // 3) Gizli dosya girişleri
+    for (const el of root.querySelectorAll('input[type=file]')) {
+      if (seen.has(el) || el.disabled) continue
+      seen.add(el)
+      fileInputs.push(el)
+    }
+    // 4) Açık Shadow DOM ve same-origin iframe'ler
+    for (const el of root.querySelectorAll('*')) {
+      if (el.shadowRoot) collect(el.shadowRoot)
+    }
+    if (root === document) {
+      for (const frame of document.querySelectorAll('iframe')) {
+        try {
+          if (frame.contentDocument && visible(frame)) collect(frame.contentDocument)
+        } catch {}
+      }
+    }
+  }
+
+  collect(document)
+
   const refs = []
   const items = []
-  const isFile = (el) => el.tagName === 'INPUT' && el.type === 'file'
-  const add = (el) => {
+  const add = (el, layer) => {
     const tag = el.tagName.toLowerCase()
     const type = tag === 'input' ? (el.type || 'text') : ''
-    const label = clean(el.getAttribute('aria-label') || el.innerText || el.value || el.placeholder || el.title || el.alt || el.name || '').slice(0, 80)
+    let label = clean(el.getAttribute('aria-label') || el.innerText || el.value || el.placeholder || el.title || el.alt || el.name || '').slice(0, 80)
     const extra = []
-    if (tag === 'a') extra.push(new URL(el.href, location.href).href.slice(0, 120))
+    if (layer) extra.push(layer)
+    if (tag === 'a' && el.href) {
+      try { extra.push(new URL(el.href, location.href).href.slice(0, 120)) } catch {}
+    }
     if (type === 'password') extra.push('password field')
     else if (tag === 'input' || tag === 'textarea') { if (el.value) extra.push('value=' + JSON.stringify(el.value.slice(0, 60))) }
     if (el.checked) extra.push('checked')
-    if (tag === 'select') extra.push('options: ' + [...el.options].slice(0, 8).map((o) => clean(o.text)).join(' | '))
+    if (el.getAttribute('aria-expanded') === 'true') extra.push('expanded')
+    if (el.getAttribute('aria-selected') === 'true') extra.push('selected')
+    if (tag === 'select') {
+      const sel = el.options[el.selectedIndex]
+      if (sel) extra.push('selected=' + JSON.stringify(clean(sel.text)))
+      extra.push('options: ' + [...el.options].slice(0, 10).map((o) => clean(o.text)).join(' | '))
+    }
+    // İkon butonları veya tekrarlayan kısa butonlar için satır/kapsayıcı bağlamı
+    if (label.length < 18 && !layer) {
+      try {
+        const row = el.closest(ROW_SELECTOR)
+        if (row && row !== el) {
+          const ctx = clean(row.innerText || '').slice(0, 48)
+          if (ctx && ctx !== label && !ctx.startsWith(label + ' ')) extra.push('in ' + JSON.stringify(ctx))
+        }
+      } catch {}
+    }
     refs.push(el)
-    items.push({ n: refs.length, role: type ? tag + '[' + type + ']' : (el.getAttribute('role') || tag), label, extra: extra.join(', ') })
+    const role = type ? tag + '[' + type + ']' : (el.getAttribute('role') || tag)
+    items.push({ n: refs.length, role, label, extra: extra.join(', ') })
   }
+
   let omitted = false
-  for (const el of document.querySelectorAll(selector)) {
-    if (el.disabled || isFile(el) || !visible(el)) continue
-    const r = el.getBoundingClientRect()
-    if (r.bottom < 0 || r.top > innerHeight * 3) continue
+  for (const entry of [...layerCandidates, ...normalCandidates]) {
     if (refs.length >= ${MAX_ELEMENTS}) { omitted = true; break }
-    add(el)
+    add(entry.el, entry.layer)
   }
-  // Dosya girişleri çoğu zaman gizli ve sayfanın sonundadır: sınırdan bağımsız, her zaman listelenir
-  let files = 0
-  for (const el of document.querySelectorAll('input[type=file]')) {
-    if (el.disabled || files >= 10) continue
-    files++
-    add(el)
+  for (const el of fileInputs.slice(0, 10)) {
+    add(el, null)
   }
+
   window.__agentRefs = refs
   const text = clean(document.body ? document.body.innerText : '')
   return { url: location.href, title: document.title, text: text.slice(0, ${MAX_TEXT}), truncated: text.length > ${MAX_TEXT}, items, omitted, scrollY: Math.round(scrollY), scrollMax: Math.round(Math.max(0, document.documentElement.scrollHeight - innerHeight)) }
@@ -77,6 +175,7 @@ interface ElementInfo {
   role: string
   label: string
   editable: boolean
+  obscured: boolean
 }
 
 interface FileChooser {
@@ -317,21 +416,26 @@ export class AgentBrowser implements BrowserController {
   private settle(contents: WebContents, signal: AbortSignal): Promise<void> {
     return new Promise((resolve) => {
       let timer: NodeJS.Timeout
-      const finish = () => {
+      let done = false
+      const finish = (delayMs: number) => {
+        if (done) return
+        done = true
         clearTimeout(timer)
         contents.off('did-stop-loading', onStop)
-        signal.removeEventListener('abort', finish)
-        // Tek sayfalık uygulamalar yükleme bittikten sonra da çizim yapar
-        setTimeout(resolve, 600)
+        signal.removeEventListener('abort', onAbort)
+        if (signal.aborted || delayMs <= 0) return resolve()
+        setTimeout(resolve, delayMs)
       }
-      const onStop = () => finish()
-      timer = setTimeout(finish, LOAD_TIMEOUT_MS)
-      signal.addEventListener('abort', finish, { once: true })
+      const onStop = () => finish(350)
+      const onAbort = () => finish(0)
+      timer = setTimeout(() => finish(0), LOAD_TIMEOUT_MS)
+      signal.addEventListener('abort', onAbort, { once: true })
       // Tıklamanın başlattığı gezinme biraz sonra başlar: kısa bir süre sonra hâlâ yüklenmiyorsa bitmiştir
       setTimeout(() => {
-        if (!contents.isLoading()) return finish()
+        if (done) return
+        if (!contents.isLoading()) return finish(250)
         contents.on('did-stop-loading', onStop)
-      }, 250)
+      }, 150)
     })
   }
 
@@ -403,7 +507,7 @@ export class AgentBrowser implements BrowserController {
     return lines.join('\n')
   }
 
-  /** Öğeyi görünür alana kaydırır ve merkezini/rolünü döndürür; numara eskidiyse hata verir. */
+  /** Öğeyi görünür alana kaydırır, tıklanabilir noktasını ve rolünü döndürür; numara eskidiyse hata verir. */
   private async locate(ref: number): Promise<ElementInfo> {
     await this.reveal()
     const info = (await this.contents().executeJavaScript(`(() => {
@@ -411,10 +515,30 @@ export class AgentBrowser implements BrowserController {
       if (!el || !el.isConnected) return null
       el.scrollIntoView({ block: 'center', inline: 'center' })
       const r = el.getBoundingClientRect()
+      const cx = Math.round(r.left + r.width / 2)
+      const cy = Math.round(r.top + r.height / 2)
+      const hits = (x, y) => {
+        const top = document.elementFromPoint(x, y)
+        return Boolean(top && (top === el || el.contains(top) || top.contains(el)))
+      }
+      let x = cx
+      let y = cy
+      let obscured = !hits(cx, cy)
+      if (obscured && r.width > 6 && r.height > 6) {
+        const probes = [
+          [Math.round(r.left + 4), cy],
+          [Math.round(r.right - 4), cy],
+          [cx, Math.round(r.top + 4)],
+          [cx, Math.round(r.bottom - 4)]
+        ]
+        for (const [px, py] of probes) {
+          if (hits(px, py)) { x = px; y = py; obscured = false; break }
+        }
+      }
       const tag = el.tagName.toLowerCase()
       const label = (el.getAttribute('aria-label') || el.innerText || el.value || el.placeholder || el.title || el.name || '').replace(/\\s+/g, ' ').trim().slice(0, 60)
       const editable = tag === 'input' || tag === 'textarea' || el.isContentEditable
-      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), role: el.getAttribute('role') || tag, label, editable }
+      return { x, y, role: el.getAttribute('role') || tag, label, editable, obscured }
     })()`)) as ElementInfo | null
     if (!info) throw new ToolError(`Element ${ref} is no longer on the page. Call browser_snapshot and use the new numbers.`)
     return info
@@ -423,6 +547,101 @@ export class AgentBrowser implements BrowserController {
   async describe(ref: number): Promise<string> {
     const info = await this.locate(ref)
     return `${info.role}${info.label ? ` "${info.label}"` : ''} [${ref}]`
+  }
+
+  /**
+   * Sayfada agent'a özel canlı sanal imleci hedef koordinata kaydırır; `click` verilirse
+   * tıklama anında hafif basma ve dalga (ripple) efekti gösterir. `pointer-events: none`
+   * olduğu için sayfa etkileşimlerini ve `elementFromPoint` sonucunu etkilemez.
+   */
+  private async moveCursor(contents: WebContents, x: number, y: number, options?: { click?: boolean }): Promise<void> {
+    const click = options?.click === true
+    try {
+      await contents.executeJavaScript(`(() => {
+        if (!document.getElementById('__agent-cursor-style')) {
+          const style = document.createElement('style')
+          style.id = '__agent-cursor-style'
+          style.textContent = \`
+            #__agent-cursor {
+              position: fixed; left: 0; top: 0; pointer-events: none; z-index: 2147483647;
+              transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease;
+              will-change: transform, opacity;
+            }
+            #__agent-cursor .ac-arrow {
+              display: block; filter: drop-shadow(0 2px 4px rgba(0,0,0,0.45));
+              transition: transform 110ms ease; transform-origin: 2px 2px;
+            }
+            #__agent-cursor.pressing .ac-arrow { transform: scale(0.84); }
+            #__agent-cursor .ac-badge {
+              position: absolute; left: 16px; top: 18px;
+              background: #2563eb; color: #fff; font: 600 9px/1 system-ui, sans-serif;
+              padding: 2px 4px; border-radius: 3px; letter-spacing: 0.04em;
+              box-shadow: 0 1px 3px rgba(0,0,0,0.35);
+            }
+            .ac-ripple {
+              position: fixed; pointer-events: none; z-index: 2147483646;
+              width: 28px; height: 28px; margin-left: -14px; margin-top: -14px;
+              border-radius: 50%; border: 2px solid #3b82f6;
+              background: rgba(59, 130, 246, 0.22);
+              animation: ac-ripple 380ms ease-out forwards;
+            }
+            @keyframes ac-ripple {
+              0% { transform: scale(0.25); opacity: 0.95; }
+              100% { transform: scale(1.45); opacity: 0; }
+            }
+          \`
+          ;(document.head || document.documentElement).appendChild(style)
+        }
+        let cursor = document.getElementById('__agent-cursor')
+        if (!cursor) {
+          cursor = document.createElement('div')
+          cursor.id = '__agent-cursor'
+          cursor.innerHTML = '<svg class="ac-arrow" width="22" height="22" viewBox="0 0 24 24" fill="none"><path d="M4 3L19.5 11.2L12.4 13.4L9.2 20.5L4 3Z" fill="#3b82f6" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round"/></svg><span class="ac-badge">AI</span>'
+          const startX = Math.round(innerWidth * 0.5)
+          const startY = Math.round(innerHeight * 0.5)
+          cursor.style.transform = 'translate3d(' + startX + 'px,' + startY + 'px,0)'
+          cursor.style.opacity = '0'
+          document.documentElement.appendChild(cursor)
+          cursor.getBoundingClientRect()
+        }
+        clearTimeout(window.__agentCursorFade)
+        cursor.style.opacity = '1'
+        cursor.style.transform = 'translate3d(' + ${Math.round(x)} + 'px,' + ${Math.round(y)} + 'px,0)'
+        window.__agentCursorFade = setTimeout(() => {
+          const c = document.getElementById('__agent-cursor')
+          if (c) c.style.opacity = '0.35'
+        }, 8000)
+      })()`)
+      contents.sendInputEvent({ type: 'mouseMove', x: Math.round(x), y: Math.round(y) })
+      await new Promise((resolve) => setTimeout(resolve, 250))
+      if (click) {
+        await contents.executeJavaScript(`(() => {
+          const cursor = document.getElementById('__agent-cursor')
+          if (cursor) {
+            cursor.classList.add('pressing')
+            setTimeout(() => cursor.classList.remove('pressing'), 150)
+          }
+          const ripple = document.createElement('div')
+          ripple.className = 'ac-ripple'
+          ripple.style.left = '${Math.round(x)}px'
+          ripple.style.top = '${Math.round(y)}px'
+          document.documentElement.appendChild(ripple)
+          setTimeout(() => ripple.remove(), 400)
+        })()`)
+      }
+    } catch {
+      // Sayfa gezinme/yenileme sırasında betik çalışamazsa sessizce devam et
+    }
+  }
+
+  private async triggerClick(contents: WebContents, ref: number, info: ElementInfo): Promise<void> {
+    await this.moveCursor(contents, info.x, info.y, { click: true })
+    if (!info.obscured) {
+      this.mouseClick(contents, info)
+      return
+    }
+    // Öğe bir üst katman/sticky header altında kalmışsa doğrudan DOM tıklaması dene
+    await contents.executeJavaScript(`(() => { const el = (window.__agentRefs || [])[${ref - 1}]; if (el) el.click() })()`)
   }
 
   async click(ref: number, signal: AbortSignal): Promise<string> {
@@ -435,14 +654,14 @@ export class AgentBrowser implements BrowserController {
       chooser = await this.withDebugger(contents, (dbg) =>
         this.interceptChooser(dbg, async () => {
           clicked = true
-          this.mouseClick(contents, info)
+          await this.triggerClick(contents, ref, info)
           await this.settle(contents, signal)
         })
       )
     } catch (error) {
       // Hata ayıklayıcı bağlanamadıysa (ör. DevTools açık) yakalamadan tıklanır
       if (clicked) throw error
-      this.mouseClick(contents, info)
+      await this.triggerClick(contents, ref, info)
       await this.settle(contents, signal)
     }
     const page = await this.snapshot()
@@ -510,6 +729,7 @@ export class AgentBrowser implements BrowserController {
     if (type === 'password') {
       throw new ToolError('This is a password field. Do not type passwords: call browser_show and ask the user to enter it themselves.')
     }
+    await this.moveCursor(contents, info.x, info.y, { click: true })
     await contents.executeJavaScript(`(() => { const el = window.__agentRefs[${ref - 1}]; el.focus(); ${options.clear ? 'if (el.select) el.select(); else document.execCommand("selectAll")' : ''} })()`)
     if (options.clear && text === '') contents.sendInputEvent({ type: 'keyDown', keyCode: 'Backspace' })
     if (text) await contents.insertText(text)
@@ -527,6 +747,7 @@ export class AgentBrowser implements BrowserController {
   /**
    * Dosya girişine doğrudan dosya verir. Öğe bir düğmeyse (ör. "Yükle") tıklar, açılan dosya seçme penceresini
    * yakalar ve dosyaları ona verir; pencere açılmazsa tıklamadan sonra sayfadaki tek dosya girişini kullanır.
+   * Düğme dosya seçici yerine bir menü/modal açtıysa hata fırlatmak yerine güncel snapshot'ı döndürür.
    */
   async upload(ref: number, files: readonly string[], signal: AbortSignal): Promise<string> {
     await this.reveal()
@@ -537,13 +758,14 @@ export class AgentBrowser implements BrowserController {
     if (!kind) throw new ToolError(`Element ${ref} is no longer on the page. Call browser_snapshot and use the new numbers.`)
     const paths = [...files]
     let via = ''
+    let openedMenu = false
     await this.withDebugger(contents, async (dbg) => {
       if (kind === 'file') {
         await this.setInputFiles(dbg, `window.__agentRefs[${ref - 1}]`, paths, ref)
         return
       }
       const info = await this.locate(ref)
-      const chooser = await this.interceptChooser(dbg, async () => this.mouseClick(contents, info), CHOOSER_TIMEOUT_MS)
+      const chooser = await this.interceptChooser(dbg, async () => this.triggerClick(contents, ref, info), CHOOSER_TIMEOUT_MS)
       if (chooser) {
         if (!chooser.multiple && paths.length > 1) {
           throw new ToolError('This upload accepts one file at a time. Call browser_upload once per file.')
@@ -553,18 +775,21 @@ export class AgentBrowser implements BrowserController {
         return
       }
       // Pencere açılmadı: tıklama sayfaya bir yükleme penceresi ve dosya girişi eklemiş olabilir
+      await new Promise((resolve) => setTimeout(resolve, 300))
       const count = (await contents.executeJavaScript(`document.querySelectorAll('input[type=file]:not([disabled])').length`)) as number
-      if (count !== 1) {
-        throw new ToolError(
-          `Clicking element ${ref} did not open a file chooser${count > 1 ? ' and the page has several file inputs' : ''}. ` +
-            'Call browser_snapshot and pass an input[file] element or the button that opens the file chooser.'
-        )
+      if (count === 1) {
+        await this.setInputFiles(dbg, `document.querySelector('input[type=file]:not([disabled])')`, paths, ref)
+        via = ' to the file input on the page'
+        return
       }
-      await this.setInputFiles(dbg, `document.querySelector('input[type=file]:not([disabled])')`, paths, ref)
-      via = ' to the file input on the page'
+      // Dosya seçici açılmadı; muhtemelen bir dropdown menü veya modal açıldı — güncel snapshot'ı göster
+      openedMenu = true
     })
     await this.settle(contents, signal)
     const page = await this.snapshot()
+    if (openedMenu) {
+      return `Clicking element ${ref} did not open a file chooser directly (it may have opened a menu or dialog). Pick the file-upload option or input[file] from the updated snapshot below and call browser_upload again.\n\n${page}`
+    }
     return `Attached ${paths.length} file(s)${via}. If the page shows its own upload/confirm button, click it next; then check the file list.\n\n${page}`
   }
 
@@ -584,12 +809,191 @@ export class AgentBrowser implements BrowserController {
     return this.snapshot()
   }
 
-  async scroll(direction: 'up' | 'down', signal: AbortSignal): Promise<string> {
+  async scroll(direction: 'up' | 'down', signal: AbortSignal, ref?: number): Promise<string> {
     await this.reveal()
     const contents = this.contents()
-    await contents.executeJavaScript(`window.scrollBy({ top: ${direction === 'up' ? '-' : ''}Math.round(innerHeight * 0.85), behavior: 'instant' })`)
+    const sign = direction === 'up' ? -1 : 1
+    await contents.executeJavaScript(`(() => {
+      const sign = ${sign}
+      const isScrollable = (el) => {
+        if (!el || el === document.body || el === document.documentElement) return false
+        const s = getComputedStyle(el)
+        if (!/(auto|scroll|overlay)/.test(s.overflowY)) return false
+        return el.scrollHeight > el.clientHeight + 8
+      }
+      let target = null
+      ${ref !== undefined ? `
+      const start = (window.__agentRefs || [])[${ref - 1}]
+      for (let p = start; p; p = p.parentElement) {
+        if (isScrollable(p)) { target = p; break }
+      }` : ''}
+      if (!target && document.documentElement.scrollHeight <= innerHeight + 10) {
+        // Pencere kaydırılamıyorsa en büyük görünür kaydırılabilir konteyneri bul
+        let bestArea = 0
+        for (const el of document.querySelectorAll('*')) {
+          if (!isScrollable(el)) continue
+          const r = el.getBoundingClientRect()
+          const area = r.width * r.height
+          if (area > bestArea && r.width > 120 && r.height > 120) { bestArea = area; target = el }
+        }
+      }
+      if (target) {
+        target.scrollBy({ top: sign * Math.round(target.clientHeight * 0.85), behavior: 'instant' })
+      } else {
+        window.scrollBy({ top: sign * Math.round(innerHeight * 0.85), behavior: 'instant' })
+      }
+    })()`)
     await this.settle(contents, signal)
     return this.snapshot()
+  }
+
+  async select(ref: number, value: string, signal: AbortSignal): Promise<string> {
+    await this.reveal()
+    const contents = this.contents()
+    const info = await this.locate(ref)
+    await this.moveCursor(contents, info.x, info.y, { click: true })
+    const res = (await contents.executeJavaScript(`(() => {
+      const el = (window.__agentRefs || [])[${ref - 1}]
+      if (!el || !el.isConnected) return { error: 'gone' }
+      if (el.tagName !== 'SELECT') return { error: 'not-select', tag: el.tagName.toLowerCase() }
+      const wanted = ${JSON.stringify(value)}.trim().toLowerCase()
+      const opts = [...el.options]
+      const match =
+        opts.find((o) => o.value.toLowerCase() === wanted || o.text.trim().toLowerCase() === wanted) ||
+        opts.find((o) => o.text.trim().toLowerCase().includes(wanted) || o.value.toLowerCase().includes(wanted))
+      if (!match) return { error: 'no-option', options: opts.slice(0, 15).map((o) => o.text.trim()) }
+      el.value = match.value
+      el.dispatchEvent(new Event('input', { bubbles: true }))
+      el.dispatchEvent(new Event('change', { bubbles: true }))
+      return { ok: true, chosen: match.text.trim() }
+    })()`)) as { ok?: boolean; chosen?: string; error?: string; tag?: string; options?: string[] }
+    if (res.error === 'gone') throw new ToolError(`Element ${ref} is no longer on the page. Call browser_snapshot and use the new numbers.`)
+    if (res.error === 'not-select') throw new ToolError(`Element ${ref} is a <${res.tag}>, not a <select> dropdown. Use browser_click for custom dropdowns.`)
+    if (res.error === 'no-option') throw new ToolError(`No option matching "${value}". Available: ${(res.options ?? []).join(' | ')}`)
+    await this.settle(contents, signal)
+    const page = await this.snapshot()
+    return `Selected "${res.chosen}".\n\n${page}`
+  }
+
+  async wait(options: { text?: string; gone?: string; timeoutMs?: number }, signal: AbortSignal): Promise<string> {
+    if (!this.currentUrl()) throw new ToolError('No page is open yet. Call browser_open first.')
+    await this.reveal()
+    const contents = this.contents()
+    const timeout = Math.min(15_000, Math.max(200, options.timeoutMs ?? (options.text || options.gone ? 5000 : 1500)))
+    const deadline = Date.now() + timeout
+    const wantText = options.text?.trim().toLowerCase() || ''
+    const goneText = options.gone?.trim().toLowerCase() || ''
+    let matched = !wantText && !goneText
+    while (Date.now() < deadline && !signal.aborted) {
+      if (wantText || goneText) {
+        const body = ((await contents.executeJavaScript(`(document.body ? document.body.innerText : '').toLowerCase()`)) as string) || ''
+        const okWant = !wantText || body.includes(wantText)
+        const okGone = !goneText || !body.includes(goneText)
+        if (okWant && okGone) {
+          matched = true
+          break
+        }
+      }
+      await new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, 200)
+        signal.addEventListener('abort', () => { clearTimeout(t); resolve() }, { once: true })
+      })
+    }
+    const page = await this.snapshot()
+    if (!matched) {
+      const cond = [wantText ? `text "${options.text}"` : '', goneText ? `"${options.gone}" to disappear` : ''].filter(Boolean).join(' and ')
+      return `Timed out after ${timeout}ms waiting for ${cond}.\n\n${page}`
+    }
+    return page
+  }
+
+  async find(query: string, signal: AbortSignal): Promise<string> {
+    if (!this.currentUrl()) throw new ToolError('No page is open yet. Call browser_open first.')
+    await this.reveal()
+    const contents = this.contents()
+    const found = (await contents.executeJavaScript(`(() => {
+      const q = ${JSON.stringify(query)}.trim().toLowerCase()
+      if (!q) return { scrolled: false, count: 0 }
+      const visible = (el) => {
+        const r = el.getBoundingClientRect()
+        if (r.width < 2 || r.height < 2) return false
+        const s = getComputedStyle(el)
+        return s.visibility !== 'hidden' && s.display !== 'none' && Number(s.opacity) > 0
+      }
+      const clean = (t) => (t || '').replace(/\\s+/g, ' ').trim()
+      const matches = []
+      const candidates = document.querySelectorAll('a[href], button, input, select, textarea, [role=button], [role=link], [role=menuitem], [role=option], [role=tab], label, li, tr, h1, h2, h3, h4, div, span')
+      for (const el of candidates) {
+        if (!visible(el)) continue
+        const label = clean(el.getAttribute('aria-label') || el.innerText || el.value || el.placeholder || el.title || '')
+        if (!label || label.length > 200) continue
+        if (!label.toLowerCase().includes(q)) continue
+        // Daha spesifik çocuk eşleşiyorsa dış kapsayıcıyı atla
+        if (matches.some((m) => el.contains(m))) continue
+        matches.push(el)
+        if (matches.length >= 20) break
+      }
+      if (matches.length > 0) {
+        matches[0].scrollIntoView({ block: 'center', inline: 'center' })
+      }
+      return { scrolled: matches.length > 0, count: matches.length }
+    })()`)) as { scrolled: boolean; count: number }
+    if (found.scrolled) await this.settle(contents, signal)
+    const page = await this.snapshot()
+    const qLower = query.trim().toLowerCase()
+    const matchingLines = page
+      .split('\n')
+      .filter((line) => /^\[\d+\] /.test(line) && line.toLowerCase().includes(qLower))
+    const header =
+      found.count === 0 && matchingLines.length === 0
+        ? `No elements matching "${query}" were found on the page.`
+        : `Matches for "${query}" (${matchingLines.length} interactive element(s) in view):\n${matchingLines.slice(0, 15).join('\n') || '(matched non-interactive text; scrolled into view)'}`
+    return `${header}\n\n${page}`
+  }
+
+  async screenshot(options: { annotate?: boolean }, _signal: AbortSignal): Promise<{ content: string; images: ImageBlock[] }> {
+    if (!this.currentUrl()) throw new ToolError('No page is open yet. Call browser_open first.')
+    await this.reveal()
+    const contents = this.contents()
+    const text = await this.snapshot()
+    const annotate = options.annotate !== false
+    try {
+      await contents.executeJavaScript(`(() => { const c = document.getElementById('__agent-cursor'); if (c) c.style.visibility = 'hidden' })()`).catch(() => {})
+      if (annotate) {
+        await contents.executeJavaScript(`(() => {
+          document.getElementById('__agent-som-overlay')?.remove()
+          const host = document.createElement('div')
+          host.id = '__agent-som-overlay'
+          host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;'
+          const refs = window.__agentRefs || []
+          for (let i = 0; i < refs.length; i++) {
+            const el = refs[i]
+            if (!el || !el.isConnected) continue
+            const r = el.getBoundingClientRect()
+            if (r.width < 2 || r.height < 2 || r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth) continue
+            const badge = document.createElement('div')
+            badge.textContent = String(i + 1)
+            badge.style.cssText = 'position:fixed;left:' + Math.max(0, Math.round(r.left)) + 'px;top:' + Math.max(0, Math.round(r.top)) + 'px;background:#d93025;color:#fff;font:bold 11px/1 monospace;padding:2px 3px;border-radius:2px;box-shadow:0 0 0 1px #fff;'
+            host.appendChild(badge)
+          }
+          document.documentElement.appendChild(host)
+        })()`)
+        await new Promise((resolve) => setTimeout(resolve, 60))
+      }
+      let img = await contents.capturePage()
+      const size = img.getSize()
+      if (size.width > MAX_SCREENSHOT_WIDTH) {
+        img = img.resize({ width: MAX_SCREENSHOT_WIDTH })
+      }
+      const data = img.toJPEG(75).toString('base64')
+      const images: ImageBlock[] = [{ type: 'image', mediaType: 'image/jpeg', data }]
+      return { content: text, images }
+    } finally {
+      await contents.executeJavaScript(`(() => { const c = document.getElementById('__agent-cursor'); if (c) c.style.visibility = '' })()`).catch(() => {})
+      if (annotate) {
+        await contents.executeJavaScript(`document.getElementById('__agent-som-overlay')?.remove()`).catch(() => {})
+      }
+    }
   }
 
   async back(signal: AbortSignal): Promise<string> {

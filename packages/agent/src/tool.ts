@@ -1,7 +1,7 @@
 /** Agent'ın çağırabileceği tool'ların sözleşmesi. Temel ve Skript tool'ları aynı arayüzü uygular. */
 
 import type { SkriptServer } from '@skript-ide/runtime-validator'
-import type { Message } from './messages'
+import type { ImageBlock, Message } from './messages'
 
 /** LLM'e gönderilen girdi şeması; tüm büyük sağlayıcıların kabul ettiği JSON Schema alt kümesi. */
 export interface JsonSchema {
@@ -241,7 +241,12 @@ export interface BrowserController {
   /** Numaralı dosya girişine (`input[type=file]`) ya da dosya seçme penceresini açan düğmeye dosya verir; yollar mutlaktır ve çağıran tarafından doğrulanmıştır. */
   upload(ref: number, files: readonly string[], signal: AbortSignal): Promise<string>
   press(key: string, signal: AbortSignal): Promise<string>
-  scroll(direction: 'up' | 'down', signal: AbortSignal): Promise<string>
+  scroll(direction: 'up' | 'down', signal: AbortSignal, ref?: number): Promise<string>
+  select(ref: number, value: string, signal: AbortSignal): Promise<string>
+  wait(options: { text?: string; gone?: string; timeoutMs?: number }, signal: AbortSignal): Promise<string>
+  find(query: string, signal: AbortSignal): Promise<string>
+  /** Sayfanın ekran görüntüsünü (isteğe bağlı numaralı öğe etiketleriyle) ve snapshot'ı döndürür. */
+  screenshot(options: { annotate?: boolean }, signal: AbortSignal): Promise<{ content: string; images: ImageBlock[] }>
   back(signal: AbortSignal): Promise<string>
   /** Açık sekmeler (`*` etkin olan). */
   listTabs(): string
@@ -368,7 +373,10 @@ export interface ConversationArchive {
   read(id: string): Promise<{ info: ConversationInfo; messages: readonly Message[] } | null>
 }
 
-export interface AgentTool<I = any> {
+/** Bir tool'un `execute` çıktısı: düz metin ya da metin + görseller (ör. ekran görüntüsü). */
+export type ToolOutput = string | { content: string; images?: ImageBlock[] }
+
+export interface AgentTool<I = any, O extends ToolOutput = string> {
   name: string
   /** LLM'in tool'u ne zaman kullanacağına karar verdiği açıklama. */
   description: string
@@ -376,14 +384,14 @@ export interface AgentTool<I = any> {
   permission: ToolPermission
   /** Onay penceresinde gösterilecek özet/değişiklik; verilmezse genel bir özet kullanılır. */
   preview?(input: I, ctx: ToolContext): Promise<Omit<ApprovalRequest, 'tool' | 'input'>>
-  /** Dönen metin LLM'e tool sonucu olarak gider. Hata fırlatmak `isError` sonucu üretir. */
-  execute(input: I, ctx: ToolContext): Promise<string>
+  /** Dönen metin (ve varsa görseller) LLM'e tool sonucu olarak gider. Hata fırlatmak `isError` sonucu üretir. */
+  execute(input: I, ctx: ToolContext): Promise<O>
 }
 
 /** Tool'un LLM'e beklenen bir hatayı (dosya yok, eşleşme yok…) bildirmek için fırlattığı hata. */
 export class ToolError extends Error {}
 
-export function defineTool<I>(tool: AgentTool<I>): AgentTool<I> {
+export function defineTool<I, O extends ToolOutput = string>(tool: AgentTool<I, O>): AgentTool<I, O> {
   return tool
 }
 

@@ -91,7 +91,8 @@ export class OpenAICompatibleProvider implements ModelProvider {
         : {}),
       // OpenAI'nin yeni modelleri `max_tokens`'ı reddediyor; diğerleri çoğunlukla yalnızca onu tanıyor
       ...(providerId === 'openai' ? { max_completion_tokens: maxTokens } : { max_tokens: maxTokens }),
-      ...(effort ? { reasoning_effort: effort } : {}),
+      // OpenRouter düşünme düzeyini `reasoning: { effort }` nesnesiyle, diğer OpenAI uyumlu sağlayıcılar `reasoning_effort` ile alır
+      ...(effort ? (providerId === 'openrouter' ? { reasoning: { effort } } : { reasoning_effort: effort }) : {}),
       stream: true,
       stream_options: { include_usage: true }
     }
@@ -242,17 +243,24 @@ export function toChatMessages(system: string, messages: readonly Message[], pro
       })
       continue
     }
-    // Tool sonuçları ayrı `tool` mesajları olarak, ardından varsa kullanıcı metni
+    // Tool sonuçları ayrı `tool` mesajları olarak, ardından varsa kullanıcı metni ve tool görselleri
+    const toolImages: ChatContentPart[] = []
     for (const block of message.content) {
       if (block.type === 'tool_result') {
         const content = block.isError ? `Error: ${block.content}` : block.content
         result.push({ role: 'tool', tool_call_id: block.callId, content })
+        if (block.images?.length) {
+          for (const img of block.images) toolImages.push({ type: 'image_url', image_url: { url: imageDataUrl(img) } })
+        }
       }
     }
     const text = joinText(message.content)
-    const images = message.content.flatMap((block): ChatContentPart[] =>
-      block.type === 'image' ? [{ type: 'image_url', image_url: { url: imageDataUrl(block) } }] : []
-    )
+    const images = [
+      ...toolImages,
+      ...message.content.flatMap((block): ChatContentPart[] =>
+        block.type === 'image' ? [{ type: 'image_url', image_url: { url: imageDataUrl(block) } }] : []
+      )
+    ]
     if (images.length) result.push({ role: 'user', content: [...(text ? [{ type: 'text' as const, text }] : []), ...images] })
     else if (text) result.push({ role: 'user', content: text })
   }

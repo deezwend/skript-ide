@@ -169,6 +169,7 @@ export function estimateMessageTokens(message: Message): number {
         break
       case 'tool_result':
         chars += block.content.length
+        if (block.images?.length) chars += block.images.length * IMAGE_TOKENS * CHARS_PER_TOKEN
         break
       case 'tool_call':
         chars += block.name.length + jsonLength(block.input)

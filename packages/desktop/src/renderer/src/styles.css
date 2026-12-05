@@ -1829,6 +1829,63 @@ h5.agent-heading {
   max-height: 240px;
 }
 
+.agent-tool-image {
+  display: block;
+  max-width: 100%;
+  max-height: 220px;
+  margin: 6px 0;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  object-fit: contain;
+}
+
+.agent-browser-group {
+  border-radius: 4px;
+  font-size: 12px;
+}
+
+.agent-browser-group > summary {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  padding: 2px 4px;
+  border-radius: 4px;
+  cursor: pointer;
+  color: var(--muted);
+  list-style: none;
+}
+
+.agent-browser-group > summary::-webkit-details-marker {
+  display: none;
+}
+
+.agent-browser-group > summary:hover {
+  background: var(--bg-hover);
+}
+
+.agent-browser-count {
+  white-space: nowrap;
+  opacity: 0.85;
+}
+
+.agent-browser-group.running > summary > .agent-tool-icon {
+  animation: agent-pulse 1s ease-in-out infinite;
+}
+
+.agent-browser-group.ok > summary > .agent-tool-icon {
+  color: #89d185;
+}
+
+.agent-browser-group.error > summary > .agent-tool-icon {
+  color: var(--error);
+}
+
+.agent-browser-steps {
+  padding-left: 14px;
+  margin-top: 2px;
+  border-left: 1px solid var(--border);
+}
+
 @keyframes agent-pulse {
   50% {
     opacity: 0.3;

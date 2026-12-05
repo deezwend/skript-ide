@@ -301,3 +301,10 @@ test('kenar durumları: dik çizgi ve ters yönlü kutu', async () => {
   for (const part of scene.parts) assert.ok(det(part.edges) > 0)
   close(distance(partCorners(scene.parts[1])[0], [0, 0, 0]), 0)
 })
+
+test('eksik şekil alanlarında beklenen JSON biçimi hata mesajına eklenir', async () => {
+  await assert.rejects(
+    compileScene({ shapes: [{ type: 'box', width: 0.5 }] }),
+    /center is required\. Expected \{"type":"box","center":/
+  )
+})

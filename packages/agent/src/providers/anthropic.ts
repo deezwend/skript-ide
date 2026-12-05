@@ -134,7 +134,16 @@ export function toAnthropicMessages(messages: readonly Message[], providerId: st
           content.push({
             type: 'tool_result',
             tool_use_id: block.callId,
-            content: block.content,
+            content:
+              block.images && block.images.length > 0
+                ? [
+                    ...(block.content ? [{ type: 'text' as const, text: block.content }] : []),
+                    ...block.images.map((img) => ({
+                      type: 'image' as const,
+                      source: { type: 'base64' as const, media_type: img.mediaType, data: img.data }
+                    }))
+                  ]
+                : block.content,
             ...(block.isError ? { is_error: true } : {})
           })
           break

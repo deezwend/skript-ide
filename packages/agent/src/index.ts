@@ -41,6 +41,7 @@ export {
   type SubagentRunner,
   type ToolContext,
   type ToolDiagnostic,
+  type ToolOutput,
   type ToolPermission,
   type Todo,
   type TodoStatus,

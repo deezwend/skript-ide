@@ -513,3 +513,36 @@ test('iptal yeniden deneme beklemesini keser', async () => {
   )
   assert.equal(provider.requests.length, 1)
 })
+
+test('aynı hatalı tool çağrısı tekrarlanınca uyarır ve 4. tekrarda loop_detected ile durur', async () => {
+  const provider = new FakeProvider(Array.from({ length: 6 }, () => callTool('echo', {})))
+  const result = await runAgent({
+    provider,
+    registry,
+    context: makeContext(),
+    system: '',
+    messages: [textMessage('user', 'x')]
+  })
+  assert.equal(result.reason, 'loop_detected')
+  assert.equal(provider.requests.length, 4)
+  // 2. tekrardan sonra modele giden tool sonucunda Loop warning bulunmalı
+  const thirdReqMessages = provider.requests[2]?.messages ?? []
+  const lastToolResult = thirdReqMessages.at(-1)?.content[0]
+  assert.equal(lastToolResult?.type, 'tool_result')
+  if (lastToolResult?.type === 'tool_result') assert.match(lastToolResult.content, /\[Loop warning:/)
+})
+
+test('ardışık 6 sadece-hata turunda farklı girdiler olsa da loop_detected ile durur', async () => {
+  const provider = new FakeProvider(
+    Array.from({ length: 8 }, (_, i) => callTool('echo', { wrong: i }))
+  )
+  const result = await runAgent({
+    provider,
+    registry,
+    context: makeContext(),
+    system: '',
+    messages: [textMessage('user', 'x')]
+  })
+  assert.equal(result.reason, 'loop_detected')
+  assert.equal(provider.requests.length, 6)
+})

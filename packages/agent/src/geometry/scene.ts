@@ -95,7 +95,41 @@ export async function compileScene(input: {
   return { parts, warnings, summary }
 }
 
+/** Her şekil tipi için beklenen alan özeti; hata mesajlarına eklenir ki model tek denemede düzeltebilsin. */
+const SHAPE_HINTS: Record<string, string> = {
+  box: 'Expected {"type":"box","center":[x,y,z],"size":[sx,sy,sz]} or {"type":"box","from":[x,y,z],"to":[x,y,z]} (optional: block, axis, angle). Do not use "width" for a box.',
+  line: 'Expected {"type":"line","from":[x,y,z],"to":[x,y,z]} (optional: width, block, cap, normal).',
+  polyline: 'Expected {"type":"polyline","points":[[x,y,z],...]} with >=2 points (optional: closed, width, block, cap, normal).',
+  triangle: 'Expected {"type":"triangle","points":[p1,p2,p3]} (optional: thickness, block).',
+  polygon: 'Expected {"type":"polygon","points":[[x,y,z],...]} with >=3 planar points (optional: fill, thickness, width, block).',
+  circle: 'Expected {"type":"circle","center":[x,y,z],"radius":r} (optional: radius2, normal, start_angle, end_angle, fill, thickness, width, tolerance, block).',
+  curve: 'Expected {"type":"curve","points":[[x,y,z],...]} with >=2 control points (optional: width, tolerance, cap, normal, block).',
+  cylinder: 'Expected {"type":"cylinder","from":[x,y,z],"to":[x,y,z],"radius":r} (optional: caps, thickness, tolerance, block).',
+  sphere: 'Expected {"type":"sphere","center":[x,y,z],"radius":r} (optional: thickness, tolerance, block).',
+  mesh: 'Expected {"type":"mesh","vertices":[[x,y,z],...],"faces":[[i0,i1,i2],...]} (optional: thickness, block).',
+  obj: 'Expected {"type":"obj","path":"file.obj"} (optional: scale, offset, axis, angle, thickness, block).'
+}
+
 async function compileShape(
+  raw: RawShape,
+  label: string,
+  defaults: SceneDefaults,
+  sink: { push(part: Part): void },
+  warnings: string[],
+  options: CompileOptions
+): Promise<void> {
+  const type = typeof raw.type === 'string' ? raw.type.trim() : undefined
+  try {
+    await compileShapeInner(raw, label, defaults, sink, warnings, options)
+  } catch (error) {
+    if (error instanceof GeometryError && type && SHAPE_HINTS[type] && !error.message.includes('Expected {')) {
+      throw new GeometryError(`${error.message} ${SHAPE_HINTS[type]}`)
+    }
+    throw error
+  }
+}
+
+async function compileShapeInner(
   raw: RawShape,
   label: string,
   defaults: SceneDefaults,

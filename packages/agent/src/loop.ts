@@ -1,6 +1,6 @@
 import { compactMessages } from './compaction'
 import { changesDiffStat } from './diff-stat'
-import { trimToolResults, type ContextLimits } from './context'
+import { pruneBrowserSnapshots, trimToolResults, type ContextLimits } from './context'
 import { DEFAULT_PERMISSION_MODE, needsApproval, type PermissionMode } from './permission'
 import { toolCalls, type ContentBlock, type Message, type ToolCallBlock, type ToolResultBlock } from './messages'
 import { completeWithRetry, type ModelProvider, type ModelResponse, type StreamDelta, type TokenUsage } from './provider'
@@ -33,8 +33,8 @@ export type AgentEvent =
   | { type: 'inbox'; blocks: ContentBlock[] }
   | { type: 'done'; reason: AgentStopReason }
 
-/** `context_full`: kısaltmaya rağmen geçmiş bağlam penceresine sığmıyor. */
-export type AgentStopReason = 'end' | 'max_tokens' | 'max_turns' | 'refusal' | 'context_full'
+/** `context_full`: kısaltmaya rağmen geçmiş bağlam penceresine sığmıyor. `loop_detected`: aynı hatalı çağrı döngüye girdi. */
+export type AgentStopReason = 'end' | 'max_tokens' | 'max_turns' | 'refusal' | 'context_full' | 'loop_detected'
 
 export interface RunAgentOptions {
   provider: ModelProvider
@@ -76,6 +76,10 @@ const DEFAULT_MAX_TURNS = Infinity
 const DEFAULT_COMPACT_AT = 0.8
 /** Bir yanıttaki okuma çağrılarının aynı anda çalışabileceği üst sınır. */
 const PARALLEL_TOOL_LIMIT = 8
+/** Aynı hatalı tool çağrısı bu kadar kez tekrarlanırsa döngü kırılır. */
+const MAX_REPEATED_ERROR_CALLS = 4
+/** Art arda bu kadar tur yalnızca tool hatası üretirse döngü kırılır. */
+const MAX_CONSECUTIVE_ERROR_TURNS = 6
 
 /**
  * Agent döngüsü: modeli çağırır, istediği tool'ları çalıştırır (onaysız okumalar eşzamanlı, gerisi
@@ -105,6 +109,10 @@ export async function runAgent(options: RunAgentOptions): Promise<RunAgentResult
     onEvent?.({ type: 'done', reason })
     return { messages, reason }
   }
+
+  /** Aynı hatalı tool çağrılarının tekrar sayısı; model aynı bozuk girdide takılırsa döngüyü kırmak için. */
+  const repeatedErrors = new Map<string, number>()
+  let consecutiveErrorTurns = 0
 
   for (let turn = 0; turn < maxTurns; turn++) {
     context.signal.throwIfAborted()
@@ -172,10 +180,55 @@ export async function runAgent(options: RunAgentOptions): Promise<RunAgentResult
     const calls = toolCalls(assistant)
     if (calls.length === 0) return finish('end')
 
-    const results = await runToolCalls(calls, registry, context, permissionMode, onEvent)
+    const rawResults = await runToolCalls(calls, registry, context, permissionMode, onEvent)
+    let loopDetected = false
+    const results = rawResults.map((result, i) => {
+      const sig = errorSignature(calls[i])
+      if (!result.isError) {
+        repeatedErrors.delete(sig)
+        return result
+      }
+      const count = (repeatedErrors.get(sig) ?? 0) + 1
+      repeatedErrors.set(sig, count)
+      if (count >= MAX_REPEATED_ERROR_CALLS) {
+        loopDetected = true
+        return result
+      }
+      if (count >= 2) {
+        return {
+          ...result,
+          content: `${result.content}\n\n[Loop warning: You already made this exact failing call (${count} times). Do NOT repeat the same arguments — fix the missing/invalid fields or change your approach.]`
+        }
+      }
+      return result
+    })
+
+    if (results.length > 0 && results.every((result) => result.isError)) {
+      consecutiveErrorTurns++
+      if (consecutiveErrorTurns >= MAX_CONSECUTIVE_ERROR_TURNS) {
+        loopDetected = true
+      } else if (consecutiveErrorTurns >= 3 && !loopDetected) {
+        const last = results[results.length - 1]
+        if (!last.content.includes('[Loop warning:')) {
+          results[results.length - 1] = {
+            ...last,
+            content: `${last.content}\n\n[Loop warning: ${consecutiveErrorTurns} consecutive turns produced only tool errors. Stop retrying blindly; inspect the error details carefully or explain the blocker to the user.]`
+          }
+        }
+      }
+    } else {
+      consecutiveErrorTurns = 0
+    }
+
     const incoming = options.inbox?.() ?? []
     messages.push({ role: 'user', content: [...results, ...incoming] })
     if (incoming.length) onEvent?.({ type: 'inbox', blocks: incoming })
+    if (loopDetected) return finish('loop_detected')
+    const pruned = pruneBrowserSnapshots(messages)
+    if (pruned) {
+      messages.splice(0, messages.length, ...pruned.messages)
+      measured = null
+    }
   }
 
   return finish('max_turns')
@@ -263,8 +316,11 @@ async function runToolCall(
         context.onFilesChanged?.(changed)
       }
     }
-    const content = await tool.execute(call.input, callContext)
+    const output = await tool.execute(call.input, callContext)
+    const content = typeof output === 'string' ? output : output.content
+    const images = typeof output === 'string' ? undefined : output.images
     const result: ToolResultBlock = { type: 'tool_result', callId: call.id, content }
+    if (images && images.length > 0) result.images = images
     if (changes.length > 0) result.diff = changesDiffStat(changes)
     return result
   } catch (error) {
@@ -273,4 +329,19 @@ async function runToolCall(
     if (error instanceof ToolError) return fail(error.message)
     return fail(`Tool failed: ${error instanceof Error ? error.message : String(error)}`)
   }
+}
+
+/** Nesne anahtarlarını sıralayarak kararlı JSON üretir (aynı girdinin farklı anahtar sırası eşleşsin). */
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value)
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`
+  const record = value as Record<string, unknown>
+  return `{${Object.keys(record)
+    .sort()
+    .map((key) => `${JSON.stringify(key)}:${stableStringify(record[key])}`)
+    .join(',')}}`
+}
+
+function errorSignature(call: ToolCallBlock): string {
+  return `${call.name}:${stableStringify(call.input)}`
 }

@@ -200,6 +200,7 @@ export function toResponsesInput(messages: readonly Message[], providerId: strin
       }
       continue
     }
+    const toolImages: ResponsesContent[] = []
     for (const block of message.content) {
       if (block.type === 'tool_result') {
         input.push({
@@ -207,12 +208,18 @@ export function toResponsesInput(messages: readonly Message[], providerId: strin
           call_id: block.callId,
           output: block.isError ? `Error: ${block.content}` : block.content
         })
+        if (block.images?.length) {
+          for (const img of block.images) toolImages.push({ type: 'input_image', image_url: imageDataUrl(img), detail: 'auto' })
+        }
       }
     }
     const text = joinText(message.content)
-    const images = message.content.flatMap((block): ResponsesContent[] =>
-      block.type === 'image' ? [{ type: 'input_image', image_url: imageDataUrl(block), detail: 'auto' }] : []
-    )
+    const images = [
+      ...toolImages,
+      ...message.content.flatMap((block): ResponsesContent[] =>
+        block.type === 'image' ? [{ type: 'input_image', image_url: imageDataUrl(block), detail: 'auto' }] : []
+      )
+    ]
     if (text || images.length) {
       input.push({ role: 'user', content: [...(text ? [{ type: 'input_text' as const, text }] : []), ...images] })
     }

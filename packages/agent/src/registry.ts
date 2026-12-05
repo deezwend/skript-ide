@@ -1,4 +1,4 @@
-import type { AgentTool, JsonSchema } from './tool'
+import type { AgentTool, JsonSchema, ToolOutput } from './tool'
 
 /** Provider'a gönderilen tool tanımı. */
 export interface ToolDefinition {
@@ -10,24 +10,24 @@ export interface ToolDefinition {
 const TOOL_NAME = /^[a-z][a-z0-9_]{0,63}$/
 
 export class ToolRegistry {
-  private readonly tools = new Map<string, AgentTool>()
+  private readonly tools = new Map<string, AgentTool<any, ToolOutput>>()
 
-  constructor(tools: readonly AgentTool[] = []) {
+  constructor(tools: readonly AgentTool<any, ToolOutput>[] = []) {
     for (const tool of tools) this.register(tool)
   }
 
-  register(tool: AgentTool): void {
+  register(tool: AgentTool<any, ToolOutput>): void {
     if (!TOOL_NAME.test(tool.name)) throw new Error(`Geçersiz tool adı: ${tool.name}`)
     if (this.tools.has(tool.name)) throw new Error(`Tool zaten kayıtlı: ${tool.name}`)
     if (tool.inputSchema.type !== 'object') throw new Error(`${tool.name}: girdi şeması bir nesne olmalı`)
     this.tools.set(tool.name, tool)
   }
 
-  get(name: string): AgentTool | undefined {
+  get(name: string): AgentTool<any, ToolOutput> | undefined {
     return this.tools.get(name)
   }
 
-  list(): AgentTool[] {
+  list(): AgentTool<any, ToolOutput>[] {
     return [...this.tools.values()]
   }
 
